@@ -1,0 +1,299 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Circle Merge</title>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/p5.js/1.9.0/p5.min.js"></script>
+  <style>
+    * { margin: 0; padding: 0; box-sizing: border-box; }
+    body { overflow: hidden; background: #0a0a0c; display: flex; justify-content: center; align-items: center; min-height: 100vh; }
+    main { display: block; }
+  </style>
+</head>
+<body>
+  <main id="main"></main>
+  <script>
+    const RAINBOW = [
+      { name: 'red', size: 20, color: [255, 80, 80] },
+      { name: 'orange', size: 30, color: [255, 160, 60] },
+      { name: 'yellow', size: 40, color: [255, 220, 80] },
+      { name: 'green', size: 50, color: [80, 220, 120] },
+      { name: 'blue', size: 60, color: [80, 160, 255] },
+      { name: 'indigo', size: 70, color: [100, 80, 200] },
+      { name: 'violet', size: 80, color: [180, 100, 220] }
+    ];
+    // Spawn weights: red common, violet rare (exponential falloff)
+    const SPAWN_WEIGHTS = [32, 16, 8, 4, 2, 1, 0.5];
+
+    let circles = [];
+    let lastSpawn = 0;
+    let dragged = null;
+    let dragOffsetX, dragOffsetY;
+    let dragTargetX, dragTargetY;
+    let circleIdCounter = 0;
+    let lastMouseX = 0, lastMouseY = 0, lastMouseTime = 0;
+    let dragSpeed = 0;
+    let windGainNode = null;
+    let windSource = null;
+    let audioCtx = null;
+
+    function weightedRandomIndex() {
+      const total = SPAWN_WEIGHTS.reduce((a, b) => a + b, 0);
+      let r = random(total);
+      for (let i = 0; i < SPAWN_WEIGHTS.length; i++) {
+        r -= SPAWN_WEIGHTS[i];
+        if (r <= 0) return i;
+      }
+      return 0;
+    }
+
+    class Circle {
+      constructor(x, y, level, fromMerge = false) {
+        this.x = x;
+        this.y = y;
+        this.vx = 0;
+        this.vy = 0;
+        this.level = level; // 0 = red ... 6 = violet
+        this.r = RAINBOW[level].size / 2;
+        this.targetR = this.r;
+        this.c = RAINBOW[level].color;
+        this.merged = false;
+        this.id = circleIdCounter++;
+        this.mergeGlow = fromMerge ? 1 : 0;
+      }
+
+      draw() {
+        const t = millis() * 0.001;
+        const swayX = sin(t * 0.8 + this.id * 1.2) * 2;
+        const swayY = cos(t * 0.6 + this.id * 0.9) * 2;
+        const sx = dragged === this ? this.x : this.x + swayX;
+        const sy = dragged === this ? this.y : this.y + swayY;
+
+        push();
+        translate(sx, sy);
+        const baseGlow = 30 + this.r * 0.5;
+        const glow = baseGlow * (1 + this.mergeGlow * 1.2);
+        drawingContext.shadowBlur = glow;
+        drawingContext.shadowColor = color(this.c[0], this.c[1], this.c[2], 180 + this.mergeGlow * 60);
+        noStroke();
+        fill(this.c[0], this.c[1], this.c[2], 240);
+        circle(0, 0, this.r * 2);
+        drawingContext.shadowBlur = 0;
+        pop();
+      }
+
+      contains(px, py) {
+        return dist(px, py, this.x, this.y) <= this.r;
+      }
+
+      overlaps(other) {
+        return dist(this.x, this.y, other.x, other.y) < this.r + other.r;
+      }
+
+      applyPhysics() {
+        this.mergeGlow = max(0, this.mergeGlow - 0.015);
+
+        if (dragged === this) {
+          const smooth = 0.22;
+          this.x += (dragTargetX - this.x) * smooth;
+          this.y += (dragTargetY - this.y) * smooth;
+          return;
+        }
+        this.x += this.vx;
+        this.y += this.vy;
+        this.vx *= 0.92;
+        this.vy *= 0.92;
+        const margin = this.r + 2;
+        if (this.x < margin) { this.x = margin; this.vx *= -0.5; }
+        if (this.x > width - margin) { this.x = width - margin; this.vx *= -0.5; }
+        if (this.y < margin) { this.y = margin; this.vy *= -0.5; }
+        if (this.y > height - margin) { this.y = height - margin; this.vy *= -0.5; }
+      }
+
+      pushApart(other) {
+        const d = dist(this.x, this.y, other.x, other.y);
+        const minD = this.r + other.r;
+        if (d < minD && d > 0) {
+          const angle = atan2(other.y - this.y, other.x - this.x);
+          const overlap = minD - d;
+          const strength = 0.15;
+          const ax = cos(angle) * overlap * strength;
+          const ay = sin(angle) * overlap * strength;
+          if (dragged !== this) { this.vx -= ax; this.vy -= ay; }
+          if (dragged !== other) { other.vx += ax; other.vy += ay; }
+        }
+      }
+    }
+
+    function spawnCircle() {
+      const level = weightedRandomIndex();
+      const r = RAINBOW[level].size / 2;
+      const x = constrain(random(r + 10, width - r - 10), r, width - r);
+      const y = constrain(random(r + 10, height - r - 10), r, height - r);
+      circles.push(new Circle(x, y, level));
+    }
+
+    function tryMerge() {
+      const toRemove = new Set();
+      const toAdd = [];
+
+      for (let i = 0; i < circles.length; i++) {
+        if (toRemove.has(i)) continue;
+        const a = circles[i];
+        if (a.merged || a.level === 6) continue;
+
+        for (let j = i + 1; j < circles.length; j++) {
+          if (toRemove.has(j)) continue;
+          const b = circles[j];
+          if (b.merged || b.level === 6) continue;
+          if (a.level !== b.level) continue;
+          if (!a.overlaps(b)) continue;
+
+          const midX = (a.x + b.x) / 2;
+          const midY = (a.y + b.y) / 2;
+          toAdd.push(new Circle(midX, midY, a.level + 1, true));
+          toRemove.add(i);
+          toRemove.add(j);
+          break;
+        }
+      }
+
+      circles = circles.filter((_, i) => !toRemove.has(i));
+      circles.push(...toAdd);
+    }
+
+    function resolveOverlaps() {
+      for (let i = 0; i < circles.length; i++) {
+        for (let j = i + 1; j < circles.length; j++) {
+          circles[i].pushApart(circles[j]);
+        }
+      }
+    }
+
+    function draw() {
+      background(10, 10, 14);
+
+      if (!dragged) dragSpeed *= 0.92;
+      updateWind();
+
+      const now = millis();
+      if (now - lastSpawn >= 5000) {
+        spawnCircle();
+        lastSpawn = now;
+      }
+
+      tryMerge();
+      resolveOverlaps();
+
+      for (const c of circles) {
+        c.applyPhysics();
+        c.draw();
+      }
+    }
+
+    function mousePressed() {
+      initAudio();
+      for (let i = circles.length - 1; i >= 0; i--) {
+        if (circles[i].contains(mouseX, mouseY)) {
+          dragged = circles[i];
+          dragOffsetX = mouseX - dragged.x;
+          dragOffsetY = mouseY - dragged.y;
+          dragTargetX = mouseX - dragOffsetX;
+          dragTargetY = mouseY - dragOffsetY;
+          lastMouseX = mouseX;
+          lastMouseY = mouseY;
+          lastMouseTime = millis();
+          return;
+        }
+      }
+    }
+
+    function mouseDragged() {
+      if (dragged) {
+        dragTargetX = mouseX - dragOffsetX;
+        dragTargetY = mouseY - dragOffsetY;
+        const now = millis();
+        const dt = (now - lastMouseTime) * 0.001;
+        if (dt > 0) {
+          const d = dist(mouseX, mouseY, lastMouseX, lastMouseY);
+          dragSpeed = 0.7 * dragSpeed + 0.3 * (d / dt);
+        }
+        lastMouseX = mouseX;
+        lastMouseY = mouseY;
+        lastMouseTime = now;
+      }
+    }
+
+    function mouseReleased() {
+      dragged = null;
+      dragSpeed = 0;
+    }
+
+    function initAudio() {
+      if (audioCtx) return;
+      audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+      const duration = 2;
+      const sampleRate = audioCtx.sampleRate;
+      const length = sampleRate * duration;
+      const buffer = audioCtx.createBuffer(1, length, sampleRate);
+      const data = buffer.getChannelData(0);
+      let last = 0;
+      for (let i = 0; i < length; i++) {
+        last = last * 0.98 + (Math.random() * 2 - 1) * 0.12;
+        data[i] = last;
+      }
+      const filter = audioCtx.createBiquadFilter();
+      filter.type = 'lowpass';
+      filter.frequency.value = 120;
+      filter.Q.value = 0.5;
+      windGainNode = audioCtx.createGain();
+      windGainNode.gain.value = 0;
+      windSource = audioCtx.createBufferSource();
+      windSource.buffer = buffer;
+      windSource.loop = true;
+      windSource.connect(filter);
+      filter.connect(windGainNode);
+      windGainNode.connect(audioCtx.destination);
+      windSource.start(0);
+    }
+
+    function updateWind() {
+      if (!windGainNode) return;
+      const targetGain = Math.min(0.35, 0.02 + dragSpeed * 0.00012);
+      const current = windGainNode.gain.value;
+      windGainNode.gain.setTargetAtTime(targetGain, audioCtx.currentTime, 0.08);
+    }
+
+    function toggleFullscreen() {
+      if (!document.fullscreenElement && !document.webkitFullscreenElement) {
+        (document.documentElement.requestFullscreen || document.documentElement.webkitRequestFullscreen).call(document.documentElement);
+      } else {
+        (document.exitFullscreen || document.webkitExitFullscreen).call(document);
+      }
+    }
+
+    function windowResized() {
+      resizeCanvas(windowWidth, windowHeight);
+      for (const c of circles) {
+        c.x = constrain(c.x, c.r, width - c.r);
+        c.y = constrain(c.y, c.r, height - c.r);
+      }
+    }
+
+    function keyPressed() {
+      if (key === 'f' || key === 'F') {
+        toggleFullscreen();
+        return false;
+      }
+    }
+
+    function setup() {
+      createCanvas(windowWidth, windowHeight).parent('main');
+      lastSpawn = millis();
+      spawnCircle();
+      spawnCircle();
+    }
+  </script>
+</body>
+</html>
